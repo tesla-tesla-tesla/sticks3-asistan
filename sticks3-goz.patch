@@ -1,0 +1,616 @@
+diff --git a/main/assets/locales/tr-TR/language.json b/main/assets/locales/tr-TR/language.json
+index e5e553d..481590d 100644
+--- a/main/assets/locales/tr-TR/language.json
++++ b/main/assets/locales/tr-TR/language.json
+@@ -17,13 +17,13 @@
+         "CHECK_NEW_VERSION_FAILED": "Yeni sürüm kontrolü başarısız, %d saniye sonra tekrar denenecek: %s",
+         "SWITCH_TO_WIFI_NETWORK": "Wi-Fi'ye geçiliyor...",
+         "SWITCH_TO_4G_NETWORK": "4G'ye geçiliyor...",
+-        "STANDBY": "Bekleme",
++        "STANDBY": "Hazır",
+         "WAKE_WORD_HINT": "Beni uyandırmak için \"%s\" deyin.",
+         "CONNECT_TO": "Bağlan ",
+         "CONNECTING": "Bağlanıyor...",
+         "CONNECTED_TO": "Bağlandı ",
+-        "LISTENING": "Dinleniyor...",
+-        "SPEAKING": "Konuşuluyor...",
++        "LISTENING": "Dinliyor",
++        "SPEAKING": "Konuşuyor",
+         "SERVER_NOT_FOUND": "Mevcut hizmet aranıyor",
+         "SERVER_NOT_CONNECTED": "Hizmete bağlanılamıyor, lütfen daha sonra deneyin",
+         "SERVER_TIMEOUT": "Yanıt zaman aşımı",
+diff --git a/main/boards/m5stack/stick-s3/config.json b/main/boards/m5stack/stick-s3/config.json
+index f5a2e39..a780d62 100644
+--- a/main/boards/m5stack/stick-s3/config.json
++++ b/main/boards/m5stack/stick-s3/config.json
+@@ -10,6 +10,15 @@
+                 "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m.csv\"",
+                 "CONFIG_SPIRAM=y"
+             ]
++        },
++        {
++            "name": "m5stack-stick-s3-tesla",
++            "sdkconfig_append": [
++                "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
++                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m.csv\"",
++                "CONFIG_SPIRAM=y",
++                "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y"
++            ]
+         }
+     ]
+-}
++}
+\ No newline at end of file
+diff --git a/main/boards/m5stack/stick-s3/eyes_display.h b/main/boards/m5stack/stick-s3/eyes_display.h
+new file mode 100644
+index 0000000..bb77fa1
+--- /dev/null
++++ b/main/boards/m5stack/stick-s3/eyes_display.h
+@@ -0,0 +1,82 @@
++#ifndef STICK_S3_EYES_DISPLAY_H_
++#define STICK_S3_EYES_DISPLAY_H_
++
++#include "application.h"
++#include "display/lcd_display.h"
++#include "eyes_layout.h"
++#include "eyes_view.h"
++#include "lvgl_theme.h"
++#include "settings.h"
++
++#include <cstring>
++
++// The standard LCD screen with the emoji replaced by animated eyes whose colour
++// and shape follow the device state.
++class EyesDisplay : public SpiLcdDisplay {
++public:
++    EyesDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel, int width,
++                int height, int offset_x, int offset_y, bool mirror_x, bool mirror_y, bool swap_xy)
++        : SpiLcdDisplay(panel_io, panel, width, height, offset_x, offset_y, mirror_x, mirror_y,
++                        swap_xy) {
++        // Dark unless another theme was chosen and saved.
++        Settings settings("display", false);
++        current_theme_ =
++            LvglThemeManager::GetInstance().GetTheme(settings.GetString("theme", "dark"));
++    }
++
++    void SetupUI() override {
++        if (setup_ui_called_) {
++            return;
++        }
++        SpiLcdDisplay::SetupUI();
++        DisplayLockGuard lock(this);
++        lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
++        layout_.Create(emoji_box_, bottom_bar_, chat_message_label_, width_, height_);
++        eyes_.Create(emoji_box_, CurrentMode);
++    }
++
++    bool SetEmotion(const char* emotion) override {
++        if (emotion == nullptr || !setup_ui_called_) {
++            return false;
++        }
++        auto mood = EyesView::Mood::kNormal;
++        if (strcmp(emotion, "sad") == 0 || strcmp(emotion, "crying") == 0) {
++            mood = EyesView::Mood::kSad;
++        } else if (strcmp(emotion, "surprised") == 0 || strcmp(emotion, "shocked") == 0) {
++            mood = EyesView::Mood::kSurprised;
++        }
++        DisplayLockGuard lock(this);
++        eyes_.SetMood(mood);
++        return true;
++    }
++
++    void SetChatMessage(const char* role, const char* content) override {
++        DisplayLockGuard lock(this);
++        SpiLcdDisplay::SetChatMessage(role, content);
++        if (setup_ui_called_) {
++            layout_.OnTextChanged();
++        }
++    }
++
++private:
++    EyesView eyes_;
++    EyesLayout layout_;
++
++    static EyesView::Mode CurrentMode() {
++        switch (Application::GetInstance().GetDeviceState()) {
++            case kDeviceStateIdle:
++            case kDeviceStateFatalError:
++                return EyesView::Mode::kIdle;
++            case kDeviceStateListening:
++                return EyesView::Mode::kListening;
++            case kDeviceStateSpeaking:
++            case kDeviceStateNotifying:
++                return EyesView::Mode::kSpeaking;
++            default:
++                return EyesView::Mode::kAwake;
++        }
++    }
++};
++
++#endif  // STICK_S3_EYES_DISPLAY_H_
+diff --git a/main/boards/m5stack/stick-s3/eyes_layout.h b/main/boards/m5stack/stick-s3/eyes_layout.h
+new file mode 100644
+index 0000000..ab3c4fc
+--- /dev/null
++++ b/main/boards/m5stack/stick-s3/eyes_layout.h
+@@ -0,0 +1,99 @@
++#ifndef STICK_S3_EYES_LAYOUT_H_
++#define STICK_S3_EYES_LAYOUT_H_
++
++// Shares the portrait screen between the eyes (top) and the wrapped text (bottom).
++// Depends on LVGL only, so the same file can be rendered on a PC.
++
++#include "eyes_view.h"
++
++class EyesLayout {
++public:
++    // Must be called with the LVGL lock held.
++    void Create(lv_obj_t* eyes_box, lv_obj_t* text_bar, lv_obj_t* text_label, int width,
++                int height) {
++        box_ = eyes_box;
++        bar_ = text_bar;
++        label_ = text_label;
++        width_ = width;
++        height_ = height;
++        lv_obj_remove_flag(box_, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_set_size(box_, EyesView::kWidth, EyesView::kHeight);
++        lv_obj_set_align(box_, LV_ALIGN_TOP_LEFT);
++        center_ = kRestCenter;
++        Place();
++        timer_ = lv_timer_create(OnTimer, 33, this);
++    }
++
++    // Call after the label text changed, with the LVGL lock held.
++    void OnTextChanged() {
++        lv_anim_delete(label_, SetShift);
++        lv_obj_set_style_translate_y(label_, 0, 0);
++        lv_obj_set_height(bar_, LV_SIZE_CONTENT);
++        lv_obj_align(label_, LV_ALIGN_CENTER, 0, 0);
++        if (lv_obj_has_flag(bar_, LV_OBJ_FLAG_HIDDEN)) {
++            return;
++        }
++        lv_obj_update_layout(bar_);
++        const int natural = lv_obj_get_height(bar_);
++        if (natural <= kMaxTextHeight) {
++            return;
++        }
++        // Too long for the space under the eyes: fix the height and roll the text up slowly.
++        lv_obj_set_height(bar_, kMaxTextHeight);
++        lv_obj_align(label_, LV_ALIGN_TOP_MID, 0, 0);
++        const int overflow = natural - kMaxTextHeight;
++        lv_anim_t anim;
++        lv_anim_init(&anim);
++        lv_anim_set_var(&anim, label_);
++        lv_anim_set_exec_cb(&anim, SetShift);
++        lv_anim_set_values(&anim, 0, -overflow);
++        lv_anim_set_delay(&anim, 3000);
++        lv_anim_set_duration(&anim, overflow * 55);
++        lv_anim_start(&anim);
++    }
++
++private:
++    static constexpr int kTopBar = 24;
++    static constexpr int kRestCenter = 112;
++    static constexpr int kMinCenter = kTopBar + EyesView::kHeight / 2;
++    static constexpr int kMaxTextHeight = 123;  // five 23 px lines and the 4 px padding
++
++    lv_obj_t* box_ = nullptr;
++    lv_obj_t* bar_ = nullptr;
++    lv_obj_t* label_ = nullptr;
++    lv_timer_t* timer_ = nullptr;
++    int width_ = 0;
++    int height_ = 0;
++    float center_ = 0;
++
++    static void SetShift(void* label, int32_t value) {
++        lv_obj_set_style_translate_y(static_cast<lv_obj_t*>(label), value, 0);
++    }
++
++    static void OnTimer(lv_timer_t* timer) {
++        static_cast<EyesLayout*>(lv_timer_get_user_data(timer))->Step();
++    }
++
++    void Step() {
++        float target = kRestCenter;
++        if (!lv_obj_has_flag(bar_, LV_OBJ_FLAG_HIDDEN)) {
++            const float middle = (kTopBar + (height_ - lv_obj_get_height(bar_))) / 2.0f;
++            target = middle < kMinCenter ? kMinCenter : middle > kRestCenter ? kRestCenter : middle;
++        }
++        const float before = center_;
++        center_ += (target - center_) * 0.25f;
++        if (fabsf(target - center_) < 0.5f) {
++            center_ = target;
++        }
++        if (lroundf(before) != lroundf(center_)) {
++            Place();
++        }
++    }
++
++    void Place() {
++        lv_obj_set_pos(box_, (width_ - EyesView::kWidth) / 2,
++                       static_cast<int>(lroundf(center_)) - EyesView::kHeight / 2);
++    }
++};
++
++#endif  // STICK_S3_EYES_LAYOUT_H_
+diff --git a/main/boards/m5stack/stick-s3/eyes_view.h b/main/boards/m5stack/stick-s3/eyes_view.h
+new file mode 100644
+index 0000000..c15a40c
+--- /dev/null
++++ b/main/boards/m5stack/stick-s3/eyes_view.h
+@@ -0,0 +1,249 @@
++#ifndef STICK_S3_EYES_VIEW_H_
++#define STICK_S3_EYES_VIEW_H_
++
++// Animated eyes for the 135x240 Stick S3 screen. Depends on LVGL only, so the
++// same file can be rendered on a PC.
++
++#include <lvgl.h>
++
++#include <cmath>
++#include <cstdint>
++
++class EyesView {
++public:
++    enum class Mode { kIdle, kAwake, kListening, kSpeaking };
++    enum class Mood { kNormal, kSad, kSurprised };
++
++    static constexpr int kWidth = 125;
++    static constexpr int kHeight = 78;
++
++    // Must be called with the LVGL lock held. mode_source is polled from the LVGL task.
++    void Create(lv_obj_t* parent, Mode (*mode_source)()) {
++        mode_source_ = mode_source;
++        obj_ = lv_obj_create(parent);
++        lv_obj_remove_style_all(obj_);
++        lv_obj_set_size(obj_, kWidth, kHeight);
++        lv_obj_remove_flag(obj_, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_remove_flag(obj_, LV_OBJ_FLAG_CLICKABLE);
++        lv_obj_add_event_cb(obj_, OnDraw, LV_EVENT_DRAW_MAIN, this);
++        mode_since_ = lv_tick_get();
++        last_tick_ = mode_since_;
++        next_blink_ = mode_since_ + 2500;
++        timer_ = lv_timer_create(OnTimer, 33, this);
++    }
++
++    // Must be called with the LVGL lock held.
++    void SetMood(Mood mood) { mood_ = mood; }
++
++private:
++    enum class Shape { kBlock, kArcUp, kArcDown };
++
++    struct Pose {
++        float w = 32;       // eye width
++        float h = 10;       // eye height (block shape)
++        float dx = 0;       // gaze offset
++        float dy = 0;
++        float r = 0x85;     // colour, kept as floats so it can fade
++        float g = 0xB7;
++        float b = 0xEB;
++    };
++
++    lv_obj_t* obj_ = nullptr;
++    lv_timer_t* timer_ = nullptr;
++    Mode (*mode_source_)() = nullptr;
++    Mode mode_ = Mode::kAwake;
++    Mood mood_ = Mood::kNormal;
++    Shape shape_ = Shape::kBlock;
++    Pose pose_;
++    float lid_ = 1.0f;      // 1 = open, 0 = closed
++    uint32_t mode_since_ = 0;
++    uint32_t last_tick_ = 0;
++    uint32_t next_blink_ = 0;
++    uint32_t drawn_hash_ = 0;
++
++    static void SetColor(Pose& pose, uint32_t rgb) {
++        pose.r = (rgb >> 16) & 0xFF;
++        pose.g = (rgb >> 8) & 0xFF;
++        pose.b = rgb & 0xFF;
++    }
++
++    static void Approach(float& value, float target, float k) { value += (target - value) * k; }
++
++    static void OnTimer(lv_timer_t* timer) {
++        static_cast<EyesView*>(lv_timer_get_user_data(timer))->Step();
++    }
++
++    void Step() {
++        const uint32_t now = lv_tick_get();
++        uint32_t dt = now - last_tick_;
++        last_tick_ = now;
++        if (dt > 100) {
++            dt = 100;
++        }
++
++        const Mode mode = mode_source_ != nullptr ? mode_source_() : Mode::kIdle;
++        if (mode != mode_) {
++            mode_ = mode;
++            mode_since_ = now;
++            next_blink_ = now + 1800;
++        }
++        const uint32_t elapsed = now - mode_since_;
++        const float t = elapsed / 1000.0f;
++
++        Pose target;
++        Shape shape = Shape::kBlock;
++        bool may_blink = true;
++        switch (mode_) {
++            case Mode::kIdle: {
++                SetColor(target, 0x85B7EB);
++                // Resting lines; every 8 s the eyes open, look left and right, close again.
++                const uint32_t cycle = elapsed % 8000;
++                if (cycle >= 5000 && cycle < 7200) {
++                    target.w = 34;
++                    target.h = 44;
++                    const uint32_t look = cycle - 5000;
++                    target.dx = look < 500 ? 0 : look < 1100 ? -7 : look < 1700 ? 7 : 0;
++                } else {
++                    may_blink = false;
++                }
++                break;
++            }
++            case Mode::kAwake: {
++                SetColor(target, 0x85B7EB);
++                target.w = 34;
++                target.h = 44;
++                target.dx = 7.0f * sinf(t * 2.2f);
++                break;
++            }
++            case Mode::kListening: {
++                SetColor(target, 0x5DCAA5);
++                target.w = 37;
++                target.h = 57 + 2.5f * sinf(t * 3.5f);
++                break;
++            }
++            case Mode::kSpeaking: {
++                SetColor(target, 0xFAC775);
++                target.w = 39;
++                if (mood_ == Mood::kSurprised) {
++                    target.h = 60;
++                } else {
++                    shape = mood_ == Mood::kSad ? Shape::kArcDown : Shape::kArcUp;
++                    may_blink = false;
++                }
++                target.dy = -5.0f * fabsf(sinf(t * 5.5f)) + 2.0f;
++                break;
++            }
++        }
++
++        // The lids close, the shape changes behind them, and they open again.
++        float lid_target = 1.0f;
++        float lid_speed = 0.012f;
++        if (shape != shape_) {
++            lid_target = 0.0f;
++            if (lid_ <= 0.02f) {
++                shape_ = shape;
++            }
++        } else if (may_blink && static_cast<int32_t>(now - next_blink_) >= 0) {
++            lid_target = 0.0f;
++            if (lid_ <= 0.02f) {
++                next_blink_ = now + 2200 + lv_rand(0, 2600);
++            }
++        }
++        const float lid_step = lid_speed * dt;
++        if (lid_ < lid_target) {
++            lid_ = lid_ + lid_step > lid_target ? lid_target : lid_ + lid_step;
++        } else if (lid_ > lid_target) {
++            lid_ = lid_ - lid_step < lid_target ? lid_target : lid_ - lid_step;
++        }
++
++        const float k = 1.0f - expf(-static_cast<float>(dt) / 70.0f);
++        Approach(pose_.w, target.w, k);
++        Approach(pose_.h, target.h, k);
++        Approach(pose_.dx, target.dx, k);
++        Approach(pose_.dy, target.dy, k);
++        Approach(pose_.r, target.r, k);
++        Approach(pose_.g, target.g, k);
++        Approach(pose_.b, target.b, k);
++
++        // Redraw only when something visible changed, so a resting face costs nothing.
++        const uint32_t hash = Hash();
++        if (hash != drawn_hash_) {
++            drawn_hash_ = hash;
++            lv_obj_invalidate(obj_);
++        }
++    }
++
++    int ClosedHeight() const {
++        const float h = 6.0f + (pose_.h - 6.0f) * lid_;
++        return h < 6.0f ? 6 : static_cast<int>(lroundf(h));
++    }
++
++    uint32_t Hash() const {
++        uint32_t hash = 2166136261u;
++        const int values[] = {
++            static_cast<int>(lroundf(pose_.w)),  ClosedHeight(),
++            static_cast<int>(lroundf(pose_.dx)), static_cast<int>(lroundf(pose_.dy)),
++            static_cast<int>(lroundf(pose_.r)),  static_cast<int>(lroundf(pose_.g)),
++            static_cast<int>(lroundf(pose_.b)),  static_cast<int>(shape_),
++            static_cast<int>(lroundf(lid_ * 16))};
++        for (int value : values) {
++            hash = (hash ^ static_cast<uint32_t>(value)) * 16777619u;
++        }
++        return hash;
++    }
++
++    static void OnDraw(lv_event_t* event) {
++        auto* self = static_cast<EyesView*>(lv_event_get_user_data(event));
++        self->Draw(lv_event_get_layer(event));
++    }
++
++    void Draw(lv_layer_t* layer) {
++        lv_area_t area;
++        lv_obj_get_coords(obj_, &area);
++        const int cx = area.x1 + kWidth / 2 + static_cast<int>(lroundf(pose_.dx));
++        const int cy = area.y1 + kHeight / 2 + static_cast<int>(lroundf(pose_.dy));
++        const lv_color_t color = lv_color_make(static_cast<uint8_t>(lroundf(pose_.r)),
++                                               static_cast<uint8_t>(lroundf(pose_.g)),
++                                               static_cast<uint8_t>(lroundf(pose_.b)));
++        constexpr int kHalfSpacing = 25;
++        DrawEye(layer, cx - kHalfSpacing, cy, color);
++        DrawEye(layer, cx + kHalfSpacing, cy, color);
++    }
++
++    void DrawEye(lv_layer_t* layer, int cx, int cy, lv_color_t color) {
++        if (shape_ != Shape::kBlock && lid_ > 0.35f) {
++            constexpr int kRadius = 20;
++            lv_draw_arc_dsc_t arc;
++            lv_draw_arc_dsc_init(&arc);
++            arc.color = color;
++            arc.width = 10;
++            arc.rounded = 1;
++            arc.radius = kRadius;
++            arc.center.x = cx;
++            // LVGL angles: 0 = right, 90 = down. The lid factor opens the arc from its middle.
++            const float half = 72.0f * lid_;
++            const float middle = shape_ == Shape::kArcUp ? 270.0f : 90.0f;
++            arc.center.y = shape_ == Shape::kArcUp ? cy + 9 : cy - 9;
++            arc.start_angle = middle - half;
++            arc.end_angle = middle + half;
++            lv_draw_arc(layer, &arc);
++            return;
++        }
++
++        const int w = static_cast<int>(lroundf(pose_.w));
++        const int h = shape_ == Shape::kBlock ? ClosedHeight() : 6;
++        lv_draw_rect_dsc_t rect;
++        lv_draw_rect_dsc_init(&rect);
++        rect.bg_color = color;
++        rect.bg_opa = LV_OPA_COVER;
++        rect.radius = h / 2 < 15 ? h / 2 : 15;
++        lv_area_t eye;
++        eye.x1 = cx - w / 2;
++        eye.x2 = eye.x1 + w - 1;
++        eye.y1 = cy - h / 2;
++        eye.y2 = eye.y1 + h - 1;
++        lv_draw_rect(layer, &rect, &eye);
++    }
++};
++
++#endif  // STICK_S3_EYES_VIEW_H_
+diff --git a/main/boards/m5stack/stick-s3/m5stack_stick_s3.cc b/main/boards/m5stack/stick-s3/m5stack_stick_s3.cc
+index 7b43bd9..151790c 100644
+--- a/main/boards/m5stack/stick-s3/m5stack_stick_s3.cc
++++ b/main/boards/m5stack/stick-s3/m5stack_stick_s3.cc
+@@ -1,6 +1,6 @@
+ #include "wifi_board.h"
+ #include "codecs/es8311_audio_codec.h"
+-#include "display/lcd_display.h"
++#include "eyes_display.h"
+ #include "application.h"
+ #include "button.h"
+ #include "config.h"
+@@ -19,39 +19,61 @@
+ #include <freertos/task.h>
+ #include "M5PM1.h"
+ 
++#include <algorithm>
++#include <mutex>
++
+ #define TAG "M5StackStickS3"
+ 
+-// reduce the output volume to 60%
++// Microphone gain in dB. The ES8311 accepts 0 to 42 in steps of 6.
++static constexpr float kMicrophoneGainDb = 36.0f;
++
+ class Sticks3AudioCodec : public Es8311AudioCodec {
+ public:
+     Sticks3AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port, int input_sample_rate, int output_sample_rate,
+         gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
+         gpio_num_t pa_pin, uint8_t es8311_addr, bool use_mclk = true, bool pa_inverted = false)
+         : Es8311AudioCodec(i2c_master_handle, i2c_port, input_sample_rate, output_sample_rate,
+-                          mclk, bclk, ws, dout, din, pa_pin, es8311_addr, use_mclk, pa_inverted) {}
++                          mclk, bclk, ws, dout, din, pa_pin, es8311_addr, use_mclk, pa_inverted) {
++        input_gain_ = kMicrophoneGainDb;
++    }
+ 
+     virtual void SetOutputVolume(int volume) override {
+-        if (volume > 100) {
+-            volume = 100;
+-        }
+-        if (volume < 0) {
+-            volume = 0;
+-        }
++        std::lock_guard<std::mutex> lock(volume_mutex_);
++        volume = std::clamp(volume, 0, 100);
++        ESP_LOGI(TAG, "Output volume: %d%%, hardware: %d%%", volume, HardwareVolume(volume));
++        Es8311AudioCodec::SetOutputVolume(HardwareVolume(volume));
+ 
+-        // Scale volume to 60% (x 0.6)
+-        int scaled_volume = (int)(volume * 0.6f + 0.5f); // Round to nearest integer
+-        ESP_LOGI(TAG, "Requested output volume: %d%%, scaled to hardware: %d%%", volume, scaled_volume);
+-
+-        // Call parent's SetOutputVolume with scaled value for hardware
+-        Es8311AudioCodec::SetOutputVolume(scaled_volume);
+-
+-        // Update output_volume_ to original value for display
++        // Keep and save the requested value, not the limited one
+         output_volume_ = volume;
+-
+-        // Save original value to settings
+         Settings settings("audio", true);
+         settings.SetInt("output_volume", volume);
+     }
++
++    virtual void EnableInput(bool enable) override {
++        WithHardwareVolume([this, enable]() { Es8311AudioCodec::EnableInput(enable); });
++    }
++
++    virtual void EnableOutput(bool enable) override {
++        WithHardwareVolume([this, enable]() { Es8311AudioCodec::EnableOutput(enable); });
++    }
++
++private:
++    std::mutex volume_mutex_;
++
++    // M5Stack asks for less than 75% on battery power, louder output can reboot the device.
++    // 80 gives 70, which is the level the stock firmware starts with.
++    static int HardwareVolume(int volume) { return std::min(volume * 7 / 8, 70); }
++
++    // The base class loads output_volume_ into the chip whenever it reopens the codec,
++    // so it has to see the limited value during that call.
++    template <typename F>
++    void WithHardwareVolume(F&& call) {
++        std::lock_guard<std::mutex> lock(volume_mutex_);
++        const int requested = output_volume_;
++        output_volume_ = HardwareVolume(requested);
++        call();
++        output_volume_ = requested;
++    }
+ };
+ 
+ class M5StackStickS3Board : public WifiBoard {
+@@ -146,7 +168,7 @@ private:
+         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+         esp_lcd_panel_disp_on_off(panel, true);
+ 
+-        display_ = new SpiLcdDisplay(panel_io, panel,
++        display_ = new EyesDisplay(panel_io, panel,
+                                      DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
+                                      DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+     }
+@@ -160,18 +182,13 @@ private:
+             app.ToggleChatState();
+         });
+ 
+-        // User button on GPIO12: single click sets stored volume to 70%
++        // User button on GPIO12: each click steps the volume 40 -> 60 -> 80 -> 40
+         user_button_.OnClick([this]() {
+             AudioCodec* codec = GetAudioCodec();
+-            if (codec) {
+-                // Use base AudioCodec::SetOutputVolume to update stored value
+-                // without touching hardware that may not be initialized yet.
+-                codec->SetOutputVolume(60);
+-                codec->AudioCodec::SetOutputVolume(60);
+-                ESP_LOGI(TAG, "User button pressed: stored volume set to 80%%");
+-            } else {
+-                ESP_LOGW(TAG, "User button pressed but codec is not available yet");
+-            }
++            const int current = codec->output_volume();
++            const int next = current < 40 ? 40 : current < 60 ? 60 : current < 80 ? 80 : 40;
++            codec->SetOutputVolume(next);
++            display_->ShowNotification(std::string(Lang::Strings::VOLUME) + "%" + std::to_string(next));
+         });
+     }
+ 

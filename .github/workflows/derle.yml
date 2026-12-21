@@ -1,0 +1,44 @@
+name: Derle
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['sticks3-goz.patch', '.github/workflows/derle.yml']
+permissions:
+  contents: write
+jobs:
+  derle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - uses: actions/checkout@v7
+      - name: Kaynak kodu al ve yamala
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          git init -q xz && cd xz
+          git remote add origin https://github.com/78/xiaozhi-esp32
+          git fetch -q --depth 1 origin 2aadcead61dca64a8b8d18e8831cb45d7593c2f6
+          git checkout -q FETCH_HEAD
+          git apply --check ../sticks3-goz.patch && git apply ../sticks3-goz.patch
+      - name: Derle
+        shell: bash
+        run: |
+          set -o pipefail
+          source "$IDF_PATH/export.sh"
+          cd xz
+          python scripts/build.py m5stack/stick-s3 --name m5stack-stick-s3-tesla --language tr-TR --wake-word hiesp 2>&1 | tee ../derleme.log
+      - name: Sonucu cikti dalina koy
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p cikti && cd cikti
+          tail -n 400 ../derleme.log > derleme.log || true
+          cp ../xz/build/merged-binary.bin ../xz/build/xiaozhi.bin ../xz/build/generated_assets.bin ../xz/build/flasher_args.json ../xz/sdkconfig . || true
+          git init -q -b cikti
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add -A && git commit -qm "Derleme ${GITHUB_RUN_NUMBER}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}" cikti
